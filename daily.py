@@ -4,13 +4,16 @@
   daily.py               build today's edition and open it
   daily.py --if-new-day  do nothing if today's edition was already built (for autostart)
   daily.py --no-open     build without opening the browser
+  daily.py --serve       keep the newspaper available on the port in config.json, and build and
+                         open a new edition once per day (this is what runs at login)
 """
-import argparse, fcntl, html, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, fcntl, html, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 import urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -379,7 +382,7 @@ def render(ed):
     empty = '<p class="meta">Nothing new found today.</p>'
     wrap = lambda cls, items, f: f'<div class="{cls}">{"".join(map(f, items))}</div>' if items else empty
     day = datetime.fromisoformat(ed["built"])
-    older = sorted(p.stem for p in EDITIONS.glob("????-??-??.html") if p.stem < day.strftime("%Y-%m-%d"))
+    older = sorted(p.stem for p in EDITIONS.glob("????-??-??.html") if p.stem < reading_day())
     prev = f' · <a href="{older[-1]}.html">Previous edition</a>' if older else ""
     note = f'<div class="note">{E_(ed["note"])}</div>' if ed["note"] else ""
     miss = f'<p class="meta">Could not reach: {E_(", ".join(ed["failed"]))}.</p>' if ed["failed"] else ""
@@ -400,6 +403,62 @@ def render(ed):
 </main></body></html>"""
 
 
+# ---------- serving ----------
+def reading_day():
+    """The edition's date. The day starts at 5 AM, so a late night does not trigger tomorrow's paper."""
+    return (datetime.now() - timedelta(hours=5)).strftime("%Y-%m-%d")
+
+
+def built_today():
+    marker = DATA / "last_run"
+    return marker.exists() and marker.read_text().strip() == reading_day()
+
+
+class Handler(BaseHTTPRequestHandler):
+    """Serves only edition pages: / is the newest, /YYYY-MM-DD.html a given day."""
+    timeout = 30
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/":
+            pages = sorted(EDITIONS.glob("????-??-??.html"))
+            page = pages[-1] if pages else None
+        elif re.fullmatch(r"/[0-9]{4}-[0-9]{2}-[0-9]{2}\.html", path):
+            page = EDITIONS / path[1:]
+        else:
+            return self.send_error(404)
+        if page and page.is_file():
+            body = page.read_bytes()
+        elif path == "/":
+            body = (b'<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="15"><title>Daily Reads</title>'
+                    b'<body style="background:#fdf3d3;font:20px Georgia,serif;padding:40px">The first edition is being built.')
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def serve(open_browser):
+    port = CFG["port"]
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log("serving on port", port)
+    while True:
+        if not built_today():
+            subprocess.run([sys.executable, str(ROOT / "daily.py"), "--if-new-day", "--no-open"])
+            if built_today() and open_browser:
+                subprocess.Popen(["xdg-open", f"http://localhost:{port}/"], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(120)
+
+
 # ---------- main ----------
 def wait_for_network(limit=300):
     end = time.time() + limit
@@ -417,19 +476,22 @@ def main():
     ap = argparse.ArgumentParser(description="Build today's Daily Reads")
     ap.add_argument("--if-new-day", action="store_true")
     ap.add_argument("--no-open", action="store_true")
+    ap.add_argument("--serve", action="store_true")
     args = ap.parse_args()
     DATA.mkdir(exist_ok=True)
     EDITIONS.mkdir(exist_ok=True)
+    if args.serve:
+        return serve(not args.no_open)
     lock = open(DATA / "lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return log("already running")
-    today, marker = datetime.now().strftime("%Y-%m-%d"), DATA / "last_run"
-    if args.if_new_day and marker.exists() and marker.read_text().strip() == today:
+    today, marker = reading_day(), DATA / "last_run"
+    if args.if_new_day and built_today():
         return log("today's edition already exists")
     if not wait_for_network():
-        sys.exit("No internet connection; will try again at the next login.")
+        sys.exit("No internet connection.")
     log("collecting")
     got, failed = collect()
     log({k: len(v) for k, v in got.items()})

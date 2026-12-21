@@ -1,4 +1,5 @@
 {
+  "port": 8787,
   "model": "sonnet",
   "counts": {"ai": 8, "funding": 6, "world": 3, "science": 5},
   "feeds": {

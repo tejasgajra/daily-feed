@@ -96,6 +96,24 @@ def read_hn():
             for h in sorted(hits, key=lambda h: -h["points"])]
 
 
+def add_page_text(items):
+    """Give link-only stories the linked page's own description and opening paragraphs."""
+    def one(it):
+        try:
+            req = urllib.request.Request(it["url"], headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                if "html" not in r.headers.get("Content-Type", ""):
+                    return
+                page = r.read(400_000).decode("utf-8", "replace")
+        except Exception:
+            return
+        page = re.sub(r"(?is)<(script|style|nav|header|footer|noscript)\b.*?</\1>", " ", page)
+        paras = [clean(p) for p in re.findall(r"(?is)<p\b[^>]*>(.*?)</p>", page)]
+        it["text"] = clean(" ".join(p for p in paras if len(p) > 60), 900)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(one, items))
+
+
 def read_papers():
     papers = json.loads(fetch("https://huggingface.co/api/daily_papers?limit=50"))
     papers.sort(key=lambda p: -(p["paper"].get("upvotes") or 0))
@@ -152,6 +170,7 @@ def collect():
             keep.append(it)
         got[sec] = keep
     got["ai"] = [i for i in got["ai"] if i["source"] != "Hacker News" or AI_RE.search(i["title"])]
+    add_page_text([i for i in got["ai"] if i["source"] == "Hacker News" and not i["text"]][:20])
     got["funding"] = [i for i in got["funding"]
                       if FUND_RE.search(i["title"]) and MONEY_RE.search(i["title"] + " " + i["text"])]
     got["videos"].sort(key=lambda v: v["date"], reverse=True)
@@ -231,7 +250,8 @@ def edit_news(got):
         "(empty string if not stated), and one sentence on what it does and who invested. Skip VC funds and roundups.\n"
         f"- world: the {n['world']} most consequential world stories, from different regions if possible. Summary: 3 sentences.\n"
         f"- science: {n['science']} physics and maths items. Summary: 2 sentences.\n"
-        "If only a headline is available, say just what the headline supports, in one sentence.\n\n"
+        "If an item has no text, prefer another; if you still pick it, return an empty summary. "
+        "Never mention points, headlines, feeds or missing details in a summary.\n\n"
         + json.dumps(listing, ensure_ascii=False))
     res = ask_claude(prompt, obj(ai=story, funding=deal, world=story, science=story))
     out = {}
@@ -262,7 +282,8 @@ def edit_videos(videos):
             "Describe these YouTube videos for someone deciding whether to watch.\n" + RULES +
             "For each id: snippet = one sentence on what it discusses; summary = 3 to 6 short points covering the "
             "argument and conclusions. Ignore sponsors and links. If there is no transcript, write only what the "
-            "title and description support, even if that is a single point.\n\n" + json.dumps(listing, ensure_ascii=False),
+            "title and description support, even if that is a single point. The page already tells the reader when there "
+            "was no transcript, so never mention transcripts, descriptions or missing information.\n\n" + json.dumps(listing, ensure_ascii=False),
             obj(videos={"type": "array", "items": obj(id=INT, snippet=STR, summary={"type": "array", "items": STR})}))
         for r in res["videos"]:
             if 0 <= r["id"] < len(batch):

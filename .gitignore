@@ -1,3 +1,4 @@
 data/
 editions/
 __pycache__/
+vendor/

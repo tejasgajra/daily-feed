@@ -1,0 +1,56 @@
+# Daily Reads settings. Changes apply to the next edition.
+# To rebuild today's edition straight away, run:  python3 daily.py
+
+# YouTube channels, one per line. Use the @handle, the channel's link, or its UC... id.
+# Add a line to follow a channel; delete it (or put # in front) to stop.
+channels = [
+  "@sentdex",
+  "@InternetOfBugs",
+  "@Fireship",
+  "@YannicKilcher",
+  "@TwoMinutePapers",
+  "@aiexplained-official",
+  "@AndrejKarpathy",
+  "@MachineLearningStreetTalk",
+  "@BackstageWithMillionaires",
+  "@SabineHossenfelder",
+  "@numberphile",
+]
+
+port = 8787        # restart the server (or log out and in) after changing this
+model = "sonnet"   # Claude model that writes the summaries
+
+# How many items each section shows
+[counts]
+hackernews = 10
+ai = 8
+funding = 6
+world = 3
+science = 5
+
+# RSS or Atom feeds for each section: ["name shown on the page", "feed address"]
+# Hacker News and Hugging Face papers are built in.
+[feeds]
+ai = [
+  ["TechCrunch AI", "https://techcrunch.com/category/artificial-intelligence/feed/"],
+  ["Simon Willison", "https://simonwillison.net/atom/everything/"],
+  ["Lobsters", "https://lobste.rs/t/ai.rss"],
+]
+funding = [
+  ["Entrackr", "https://entrackr.com/rss"],
+  ["Inc42", "https://inc42.com/feed/"],
+  ["Crunchbase News", "https://news.crunchbase.com/feed/"],
+  ["TechCrunch", "https://techcrunch.com/category/venture/feed/"],
+  ["Mint", "https://www.livemint.com/rss/companies"],
+]
+world = [
+  ["BBC", "https://feeds.bbci.co.uk/news/world/rss.xml"],
+  ["WSJ", "https://feeds.content.dowjones.io/public/rss/RSSWorldNews"],
+  ["Mint", "https://www.livemint.com/rss/news"],
+  ["Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"],
+]
+science = [
+  ["Quanta", "https://www.quantamagazine.org/feed/"],
+  ["Physics World", "https://physicsworld.com/feed/"],
+  ["Phys.org", "https://phys.org/rss-feed/physics-news/"],
+]

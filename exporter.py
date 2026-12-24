@@ -186,6 +186,15 @@ def from_html(body, base):
     return blocks
 
 
+def page_title(body):
+    soup = BeautifulSoup(body, "lxml")
+    meta = soup.find("meta", attrs={"property": "og:title"}) or soup.find("meta", attrs={"name": "twitter:title"})
+    for t in (meta and meta.get("content"), soup.h1 and soup.h1.get_text(" "), soup.title and soup.title.get_text(" ")):
+        if t and tidy(t):
+            return tidy(t)[:200]
+    return None
+
+
 def from_pdf(body):
     with tempfile.TemporaryDirectory() as tmp:
         f = Path(tmp) / "a.pdf"
@@ -218,28 +227,29 @@ def length(blocks):
 
 
 def load(url):
-    """(blocks, original PDF bytes or None)"""
+    """(blocks, original PDF bytes or None, page title or None)"""
     hn = re.match(r"https://news\.ycombinator\.com/item\?id=(\d+)$", url)
     if hn:
-        return from_hn(hn[1]), None
+        item = json.loads(fetch(f"https://hn.algolia.com/api/v1/items/{hn[1]}")[0])
+        return from_hn(hn[1]), None, item.get("title")
     paper = re.match(r"https://huggingface\.co/papers/([\d.]+)$", url) or re.match(r"https?://arxiv\.org/(?:abs|pdf|html)/([\d.]+)", url)
     if paper:
-        pdf = None
+        pdf, title = None, None
         try:
             body, _, final = fetch(f"https://arxiv.org/html/{paper[1]}")
-            blocks = from_html(body, final)
+            blocks, title = from_html(body, final), page_title(body)
         except Exception:
             blocks = []
         if length(blocks) < 3000:
             pdf = fetch(f"https://arxiv.org/pdf/{paper[1]}", 40_000_000)[0]
             blocks = from_pdf(pdf)
-        return blocks, pdf
+        return blocks, pdf, title
     body, kind, final = fetch(url, 40_000_000)
     if kind == "application/pdf" or body[:5] == b"%PDF-":
-        return from_pdf(body), body
+        return from_pdf(body), body, None
     if "html" not in kind:
         raise ExportError("That link is not an article.")
-    return from_html(body, final), None
+    return from_html(body, final), None, page_title(body)
 
 
 def load_images(blocks):
@@ -383,17 +393,22 @@ def make_pdf(title, source, url, blocks):
 
 
 def export(title, source, url, fmt):
+    """title and source may be None for a pasted link: the page's own title and the site's name are used."""
     try:
-        blocks, pdf = load(url)
+        blocks, pdf, found = load(url)
     except ExportError:
         raise
     except Exception as ex:
+        if isinstance(ex, socket.gaierror) or isinstance(getattr(ex, "reason", None), socket.gaierror):
+            raise ExportError("Couldn't find that website. Check the link for typos.")
         raise ExportError(f"The site did not let the newspaper open this article ({type(ex).__name__}: {ex}).")
+    title = title or found or urllib.parse.urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1] or url
+    source = source or urllib.parse.urlsplit(url).hostname.removeprefix("www.")
     if fmt == "pdf" and pdf:
-        return pdf
+        return pdf, title
     if length(blocks) < 500:
         raise ExportError("Only a small part of this article is readable without its own site, often because of a paywall "
                           "or because it is a video or app. Open the link instead.")
     blocks = [(k, v) for k, v in blocks if not (k in ("h2", "h3") and plain(v).casefold() == title.casefold())]
     blocks = load_images(blocks)
-    return (make_epub if fmt == "epub" else make_pdf)(title, source, url, blocks)
+    return (make_epub if fmt == "epub" else make_pdf)(title, source, url, blocks), title

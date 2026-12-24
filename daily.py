@@ -401,6 +401,12 @@ a:hover{color:var(--accent);text-decoration-color:currentColor}
 .hn{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:repeat(2,1fr);gap:24px 36px}
 .hn li{counter-increment:n;padding-left:40px;position:relative}
 .hn li::before{content:counter(n);position:absolute;left:0;top:-3px;font-size:24px;font-weight:700;color:var(--accent)}
+.save{background:var(--card);border:1px solid var(--rule);border-radius:10px;padding:14px 16px;margin-bottom:32px}
+.save label{display:block;font:600 14px/1.4 system-ui,"Noto Sans",sans-serif;margin-bottom:8px}
+.save div{display:flex;gap:8px}
+.save input{flex:1;min-width:0;font:16px system-ui,"Noto Sans",sans-serif;padding:10px 14px;border:1px solid var(--accent);border-radius:999px;background:#fff;color:var(--ink)}
+.save button{font:600 14px/1 system-ui,"Noto Sans",sans-serif;padding:10px 16px;border-radius:999px;border:1px solid var(--accent);background:var(--sun);color:var(--ink);cursor:pointer}
+.save button:hover{background:#eeb528}
 .videos{display:grid;grid-template-columns:repeat(2,1fr);gap:18px;align-items:start}
 .video{background:var(--card);border:1px solid var(--rule);border-radius:10px;padding:16px 18px}
 .actions{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start;margin-top:12px}
@@ -494,6 +500,9 @@ def render(ed):
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Daily Reads, {day:%-d %B %Y}</title><style>{CSS}</style></head><body><main>
 <header><h1>Daily Reads</h1><p class="meta">{day:%A, %-d %B %Y} · built at {day:%-I:%M %p}{prev}</p></header>
+<form class="save" action="/save" method="get"><label for="save-url">Make an e-book from any article</label>
+<div><input id="save-url" name="url" type="url" inputmode="url" required placeholder="Paste a link" autocomplete="off">
+<button name="fmt" value="epub">EPUB</button><button name="fmt" value="pdf">PDF</button></div></form>
 {note}
 <section><h2>Three things in the world</h2>{wrap("world", ed["world"], story)}</section>
 <section><h2>Hacker News top {len(ed["hackernews"])}</h2>{hn}</section>
@@ -507,6 +516,10 @@ document.querySelectorAll('.exports a').forEach(a => a.addEventListener('click',
   const t = a.textContent; a.textContent = 'Preparing…'; a.setAttribute('aria-busy', 'true');
   setTimeout(() => {{ a.textContent = t; a.removeAttribute('aria-busy'); }}, 8000);
 }}));
+document.querySelector('.save').addEventListener('submit', e => {{
+  const b = e.submitter, t = b.textContent; b.textContent = 'Preparing…';
+  setTimeout(() => {{ b.textContent = t; }}, 8000);
+}});
 </script></body></html>"""
 
 
@@ -533,7 +546,8 @@ def find_story(k):
 
 
 class Handler(BaseHTTPRequestHandler):
-    """/ is the newest edition, /YYYY-MM-DD.html a given day, /export/KEY.epub (or .pdf) one of its articles."""
+    """/ is the newest edition, /YYYY-MM-DD.html a given day, /export/KEY.epub (or .pdf) one of its articles,
+    /save?url=...&fmt=epub any article pasted into the page."""
     timeout = 30
 
     def do_GET(self):
@@ -541,6 +555,9 @@ class Handler(BaseHTTPRequestHandler):
         wanted = re.fullmatch(r"/export/([0-9a-f]{12})\.(epub|pdf)", path)
         if wanted:
             return self.send_export(*wanted.groups())
+        if path == "/save":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self.send_pasted(q.get("url", [""])[0].strip(), q.get("fmt", ["epub"])[0])
         if path == "/":
             pages = sorted(EDITIONS.glob("????-??-??.html"))
             page = pages[-1] if pages else None
@@ -567,28 +584,52 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def fail(self, why, url=None):
+        back = f'<p>{link({"url": url}, "Open the article")}</p>' if url else ""
+        self.reply(502, "text/html; charset=utf-8", (
+            '<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>Could not export</title><body style="background:#fdf3d3;color:#33270f;font:18px/1.5 Georgia,serif;padding:32px;max-width:640px">'
+            f'<h1>Could not export this article</h1><p>{E_(why)}</p>{back}'
+            '<p><a href="/" style="color:inherit">Back to Daily Reads</a></p>').encode())
+
+    def make(self, title, source, url, fmt):
+        """(file bytes, title), or None after telling the reader why it failed."""
+        try:
+            return exporter.export(title, source, url, fmt)
+        except Exception as ex:
+            log("export failed:", url, repr(ex))
+            self.fail(str(ex) if isinstance(ex, exporter.ExportError) else "Something went wrong while making the file.",
+                      url if url.startswith(("http://", "https://")) else None)
+
+    def send_file(self, body, title, fmt, fallback):
+        name = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:60].strip("-") or fallback
+        self.reply(200, "application/epub+zip" if fmt == "epub" else "application/pdf", body, f"{name}.{fmt}")
+
     def send_export(self, k, fmt):
         it = find_story(k)
         if not it:
             return self.send_error(404)
         saved = DATA / "exports" / f"{k}.{fmt}"
         if not saved.exists():
-            try:
-                body = exporter.export(it["title"], it["source"], it["url"], fmt)
-            except Exception as ex:
-                log("export failed:", it["url"], repr(ex))
-                why = str(ex) if isinstance(ex, exporter.ExportError) else "Something went wrong while making the file."
-                return self.reply(502, "text/html; charset=utf-8", (
-                    '<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-                    '<title>Could not export</title><body style="background:#fdf3d3;color:#33270f;font:18px/1.5 Georgia,serif;padding:32px;max-width:640px">'
-                    f'<h1>Could not export this article</h1><p>{E_(why)}</p><p>{link(it, "Open the article")}</p>'
-                    '<p><a href="/" style="color:inherit">Back to Daily Reads</a></p>').encode())
+            made = self.make(it["title"], it["source"], it["url"], fmt)
+            if not made:
+                return
             saved.parent.mkdir(exist_ok=True)
             part = saved.with_suffix(f".{fmt}.{threading.get_ident()}")
-            part.write_bytes(body)
+            part.write_bytes(made[0])
             part.replace(saved)
-        name = re.sub(r"[^A-Za-z0-9]+", "-", it["title"]).strip("-")[:60].strip("-") or k
-        self.reply(200, "application/epub+zip" if fmt == "epub" else "application/pdf", saved.read_bytes(), f"{name}.{fmt}")
+        self.send_file(saved.read_bytes(), it["title"], fmt, k)
+
+    def send_pasted(self, url, fmt):
+        if fmt not in ("epub", "pdf"):
+            return self.send_error(400)
+        if url and not re.match(r"https?://", url, re.I):
+            url = "https://" + url
+        if not re.fullmatch(r"https?://[^\s/?#]+\.[^\s]*", url):
+            return self.fail("That doesn't look like a web address. Copy the article's link and paste it in.")
+        made = self.make(None, None, url, fmt)
+        if made:
+            self.send_file(made[0], made[1], fmt, "article")
 
     def log_message(self, *a):
         pass

@@ -420,6 +420,17 @@ details ul{margin:12px 0 6px;padding-left:20px}
 details li{margin-bottom:5px}
 .pre{white-space:pre-line;overflow-wrap:anywhere;margin-top:12px}
 footer{border-top:1px solid var(--rule);padding-top:14px}
+.tabs{display:flex;gap:8px;margin:0 0 14px}
+.tabs a{font:600 14px/1 system-ui,"Noto Sans",sans-serif;padding:10px 16px;border:1px solid var(--accent);border-radius:999px;text-decoration:none}
+.tabs a[aria-current]{background:var(--sun);color:var(--ink)}
+.lists{display:flex;flex-wrap:wrap;gap:6px 18px;font:600 15px/1.4 system-ui,"Noto Sans",sans-serif;margin:0 0 20px}
+.lists a{padding:6px 0;text-decoration:none;border-bottom:2px solid transparent}
+.lists a[aria-current]{border-bottom-color:var(--accent);color:var(--accent)}
+.browse{margin:0;padding:0;list-style:none}
+.browse li{display:grid;grid-template-columns:44px 1fr;padding:14px 0;border-bottom:1px solid var(--rule)}
+.browse .n{font-size:20px;font-weight:700;color:var(--accent)}
+.browse .exports{flex-wrap:wrap}
+.more{display:inline-block;margin-top:20px}
 @media(max-width:760px){.world,.two,.videos,.hn{grid-template-columns:1fr}.deals td{display:block;border:0;padding:0}.deals tr{display:block;padding:12px 0;border-bottom:1px solid var(--rule)}}
 """
 E_ = lambda s: html.escape(str(s or ""), quote=True)
@@ -484,6 +495,18 @@ def video(v):
             f'<a class="btn" href="{E_(v["url"])}" target="_blank" rel="noopener noreferrer">Watch</a></div></article>')
 
 
+def tabs(here):
+    pages = (("/", "Today's paper"), ("/hn", "Hacker News"))
+    return '<nav class="tabs" aria-label="Pages">' + "".join(
+        f'<a href="{u}"{" aria-current=\"page\"" if u == here else ""}>{t}</a>' for u, t in pages) + "</nav>"
+
+
+EXPORT_JS = """document.querySelectorAll('.exports a').forEach(a => a.addEventListener('click', () => {
+  const t = a.textContent; a.textContent = 'Preparing…'; a.setAttribute('aria-busy', 'true');
+  setTimeout(() => { a.textContent = t; a.removeAttribute('aria-busy'); }, 8000);
+}));"""
+
+
 def render(ed):
     empty = '<p class="meta">Nothing new found today.</p>'
     wrap = lambda cls, items, f: f'<div class="{cls}">{"".join(map(f, items))}</div>' if items else empty
@@ -499,7 +522,7 @@ def render(ed):
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Daily Reads, {day:%-d %B %Y}</title><style>{CSS}</style></head><body><main>
-<header><h1>Daily Reads</h1><p class="meta">{day:%A, %-d %B %Y} · built at {day:%-I:%M %p}{prev}</p></header>
+<header>{tabs("/")}<h1>Daily Reads</h1><p class="meta">{day:%A, %-d %B %Y} · built at {day:%-I:%M %p}{prev}</p></header>
 <form class="save" action="/save" method="get"><label for="save-url">Make an e-book from any article</label>
 <div><input id="save-url" name="url" type="url" inputmode="url" required placeholder="Paste a link" autocomplete="off">
 <button name="fmt" value="epub">EPUB</button><button name="fmt" value="pdf">PDF</button></div></form>
@@ -512,15 +535,93 @@ def render(ed):
 <section><h2>Science corner</h2>{wrap("two", ed["science"], story)}</section>
 <footer>{miss}{credit}</footer>
 </main><script>
-document.querySelectorAll('.exports a').forEach(a => a.addEventListener('click', () => {{
-  const t = a.textContent; a.textContent = 'Preparing…'; a.setAttribute('aria-busy', 'true');
-  setTimeout(() => {{ a.textContent = t; a.removeAttribute('aria-busy'); }}, 8000);
-}}));
+{EXPORT_JS}
 document.querySelector('.save').addEventListener('submit', e => {{
   const b = e.submitter, t = b.textContent; b.textContent = 'Preparing…';
   setTimeout(() => {{ b.textContent = t; }}, 8000);
 }});
 </script></body></html>"""
+
+
+# ---------- Hacker News tab ----------
+HN_LISTS = {"top": ("topstories", "Top"), "new": ("newstories", "New"), "best": ("beststories", "Best"),
+            "ask": ("askstories", "Ask"), "show": ("showstories", "Show")}
+HN_API, HN_PER_PAGE = "https://hacker-news.firebaseio.com/v0/", 30
+_hn_cache, _hn_lock = {}, threading.Lock()
+
+
+def hn_get(path, ttl=300):
+    """One Hacker News API answer, kept for ttl seconds so paging and reloading stay quick."""
+    with _hn_lock:
+        hit = _hn_cache.get(path)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+    value = json.loads(fetch(HN_API + path, timeout=15))
+    with _hn_lock:
+        if len(_hn_cache) > 2000:
+            _hn_cache.clear()
+        _hn_cache[path] = (time.time(), value)
+    return value
+
+
+def hn_when(t):
+    mins = max(0, int(time.time() - t) // 60)
+    return (f"{mins} min ago" if mins < 60 else f"{mins // 60} hour{'s' * (mins >= 120)} ago" if mins < 1440
+            else f"{mins // 1440} day{'s' * (mins >= 2880)} ago")
+
+
+def save_link(url, fmt):
+    return "/save?" + urllib.parse.urlencode({"url": url, "fmt": fmt})
+
+
+def hn_row(n, it):
+    thread = f"https://news.ycombinator.com/item?id={it['id']}"
+    url = it.get("url") or thread
+    title = it.get("title") or "(untitled)"
+    host = urllib.parse.urlsplit(url).hostname or ""
+    host = host.removeprefix("www.") if it.get("url") else ""
+    meta = [f'{it.get("score", 0)} points', f'by {E_(it.get("by", "?"))}', hn_when(it.get("time", time.time())),
+            link({"url": thread}, f'{it.get("descendants", 0)} comments')]
+    buttons = [f'<a href="{E_(save_link(url, "epub"))}" aria-label="Export as EPUB: {E_(title)}">EPUB</a>',
+               f'<a href="{E_(save_link(url, "pdf"))}" aria-label="Export as PDF: {E_(title)}">PDF</a>']
+    if it.get("url") and it.get("descendants"):
+        buttons.append(f'<a href="{E_(save_link(thread, "epub"))}" aria-label="Export the comments as EPUB: {E_(title)}">Comments EPUB</a>')
+    return (f'<li><span class="n">{n}</span><div><h3>{link({"url": url}, title)}'
+            f'{f" <span class=meta>({E_(host)})</span>" if host else ""}</h3>'
+            f'<p class="meta">{" · ".join(meta)}</p><span class="exports"><span class="meta">Export</span>{"".join(buttons)}</span></div></li>')
+
+
+def render_hn(which, page):
+    name, label = HN_LISTS[which]
+    try:
+        ids = hn_get(f"{name}.json")
+        start = (page - 1) * HN_PER_PAGE
+        chunk = ids[start:start + HN_PER_PAGE]
+        with ThreadPoolExecutor(HN_PER_PAGE) as pool:
+            items = [it for it in pool.map(_safe_item, chunk) if it and not it.get("dead") and not it.get("deleted")]
+        rows = "".join(hn_row(start + k + 1, it) for k, it in enumerate(items))
+        body = f'<ol class="browse">{rows}</ol>' if rows else '<p class="meta">Nothing here right now.</p>'
+        if start + HN_PER_PAGE < len(ids):
+            body += f'<a class="btn more" href="/hn?list={which}&amp;page={page + 1}">More</a>'
+    except Exception as ex:
+        log("hn browse failed:", repr(ex))
+        body = '<p class="note">Couldn\'t reach Hacker News just now. Check the internet connection and reload.</p>'
+    lists = "".join(f'<a href="/hn?list={k}"{" aria-current=\"page\"" if k == which else ""}>{v[1]}</a>'
+                    for k, v in HN_LISTS.items())
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hacker News, {label} · Daily Reads</title><style>{CSS}</style></head><body><main>
+<header>{tabs("/hn")}<h1>Hacker News</h1><p class="meta">Live from news.ycombinator.com · page {page} · refreshed every 5 minutes</p></header>
+<nav class="lists" aria-label="Lists">{lists}</nav>
+{body}
+</main><script>{EXPORT_JS}</script></body></html>"""
+
+
+def _safe_item(i):
+    try:
+        return hn_get(f"item/{i}.json")
+    except Exception:
+        return None
 
 
 # ---------- serving ----------
@@ -558,6 +659,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/save":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self.send_pasted(q.get("url", [""])[0].strip(), q.get("fmt", ["epub"])[0])
+        if path == "/hn":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            which = q.get("list", ["top"])[0]
+            page = q.get("page", ["1"])[0]
+            if which not in HN_LISTS or not page.isdigit() or not 1 <= int(page) <= 20:
+                return self.send_error(404)
+            return self.reply(200, "text/html; charset=utf-8", render_hn(which, int(page)).encode())
         if path == "/":
             pages = sorted(EDITIONS.glob("????-??-??.html"))
             page = pages[-1] if pages else None
@@ -629,7 +737,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail("That doesn't look like a web address. Copy the article's link and paste it in.")
         made = self.make(None, None, url, fmt)
         if made:
-            self.send_file(made[0], made[1], fmt, "article")
+            title = made[1]
+            hn = re.fullmatch(r"https://news\.ycombinator\.com/item\?id=(\d+)", url)
+            if hn and (_safe_item(hn[1]) or {}).get("url"):
+                title += " (HN comments)"  # keeps it apart from the article's own file on the e-reader
+            self.send_file(made[0], title, fmt, "article")
 
     def log_message(self, *a):
         pass

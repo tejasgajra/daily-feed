@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import exporter
+from bs4 import BeautifulSoup
 
 ROOT = Path(__file__).resolve().parent
 DATA, EDITIONS = ROOT / "data", ROOT / "editions"
@@ -436,6 +437,25 @@ footer{border-top:1px solid var(--rule);padding-top:14px}
 .browse .n{font-size:22px;font-weight:700;color:var(--accent)}
 .browse .exports{flex-wrap:wrap}
 .more{display:inline-block;margin-top:20px}
+.story{margin-bottom:26px;max-width:800px}
+.comments{max-width:800px}
+.story .title{border:0;padding:0;margin-bottom:6px;line-height:1.3}
+.ct{overflow-wrap:anywhere}
+.ct p{margin:8px 0 0}
+.ct pre{white-space:pre-wrap;font-size:14px;background:var(--card);padding:8px 10px;border-radius:6px;margin:8px 0 0}
+.ct a{color:var(--accent)}
+.lead{margin:10px 0 4px}
+.comments{border-top:3px double var(--accent);padding-top:6px}
+.c{margin:14px 0 0;padding-left:14px;border-left:2px solid var(--rule)}
+.comments>.c{border-left:0;padding-left:0;padding-bottom:14px;border-bottom:1px solid var(--rule)}
+.c .c{margin-left:2px}
+.c .c .c .c .c .c .c{padding-left:7px}
+.c>summary{background:none;padding:4px 0;border-radius:0;font:13.5px/1.5 var(--font);color:var(--soft);display:block}
+.c>summary b{color:var(--ink);font-size:14.5px}
+.c>summary b.op{color:var(--accent)}
+.c>summary .fold::after{content:" [–]";color:var(--accent)}
+.c:not([open])>summary .fold::after{content:" [+]"}
+.c:not([open])>summary{opacity:.8}
 @media(max-width:760px){.world,.two,.videos,.hn{grid-template-columns:1fr}.deals td{display:block;border:0;padding:0}.deals tr{display:block;padding:12px 0;border-bottom:1px solid var(--rule)}}
 """
 E_ = lambda s: html.escape(str(s or ""), quote=True)
@@ -469,7 +489,9 @@ def story(it):
     if it.get("points"):
         meta.append(f'{it["points"]} {"upvotes" if "papers" in it["source"] else "points"}')
     if it.get("discuss"):
-        meta.append(link({"url": it["discuss"]}, f'{it.get("comments", 0)} comments'))
+        hn = re.search(r"news\.ycombinator\.com/item\?id=(\d+)", it["discuss"])
+        meta.append(f'<a href="/hn/item?id={hn[1]}">{it.get("comments", 0)} comments</a>' if hn
+                    else link({"url": it["discuss"]}, f'{it.get("comments", 0)} comments'))
     if it.get("date"):
         meta.append(ago(it["date"]))
     body = f'<p>{E_(it["summary"])}</p>' if it.get("summary") else ""
@@ -555,17 +577,18 @@ HN_API, HN_PER_PAGE = "https://hacker-news.firebaseio.com/v0/", 30
 _hn_cache, _hn_lock = {}, threading.Lock()
 
 
-def hn_get(path, ttl=300):
+def hn_get(path, ttl=300, base=HN_API):
     """One Hacker News API answer, kept for ttl seconds so paging and reloading stay quick."""
+    url = base + path
     with _hn_lock:
-        hit = _hn_cache.get(path)
+        hit = _hn_cache.get(url)
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
-    value = json.loads(fetch(HN_API + path, timeout=15))
+    value = json.loads(fetch(url, timeout=20))
     with _hn_lock:
         if len(_hn_cache) > 2000:
             _hn_cache.clear()
-        _hn_cache[path] = (time.time(), value)
+        _hn_cache[url] = (time.time(), value)
     return value
 
 
@@ -586,12 +609,13 @@ def hn_row(n, it):
     host = urllib.parse.urlsplit(url).hostname or ""
     host = host.removeprefix("www.") if it.get("url") else ""
     meta = [f'{it.get("score", 0)} points', f'by {E_(it.get("by", "?"))}', hn_when(it.get("time", time.time())),
-            link({"url": thread}, f'{it.get("descendants", 0)} comments')]
+            f'<a href="/hn/item?id={it["id"]}">{it.get("descendants", 0)} comments</a>']
     buttons = [f'<a href="{E_(save_link(url, "epub"))}" aria-label="Export as EPUB: {E_(title)}">EPUB</a>',
                f'<a href="{E_(save_link(url, "pdf"))}" aria-label="Export as PDF: {E_(title)}">PDF</a>']
     if it.get("url") and it.get("descendants"):
         buttons.append(f'<a href="{E_(save_link(thread, "epub"))}" aria-label="Export the comments as EPUB: {E_(title)}">Comments EPUB</a>')
-    return (f'<li><span class="n">{n}</span><div><h3>{link({"url": url}, title)}'
+    head = link({"url": url}, title) if it.get("url") else f'<a href="/hn/item?id={it["id"]}">{E_(title)}</a>'
+    return (f'<li><span class="n">{n}</span><div><h3>{head}'
             f'{f" <span class=meta>({E_(host)})</span>" if host else ""}</h3>'
             f'<p class="meta">{" · ".join(meta)}</p><span class="exports"><span class="meta">Export</span>{"".join(buttons)}</span></div></li>')
 
@@ -618,6 +642,84 @@ def render_hn(which, page):
 <title>Hacker News, {label} · Daily Reads</title><style>{CSS}</style></head><body><main>
 <header>{tabs("/hn")}<h1>Hacker News</h1><p class="meta">Live from news.ycombinator.com · page {page} · refreshed every 5 minutes</p></header>
 <nav class="lists" aria-label="Lists">{lists}</nav>
+{body}
+</main><script>{EXPORT_JS}</script></body></html>"""
+
+
+ALLOWED = {"p", "i", "em", "b", "strong", "a", "pre", "code", "br"}
+
+
+def safe_html(text):
+    """Comment HTML from Hacker News, cut down to plain formatting and http(s) links."""
+    soup = BeautifulSoup(f"<div>{text or ''}</div>", "lxml")
+    root = soup.div
+    for junk in root.find_all(["script", "style"]):
+        junk.decompose()
+    for tag in root.find_all(True):
+        if tag.name not in ALLOWED:
+            tag.unwrap()
+            continue
+        href = tag.get("href", "") if tag.name == "a" else ""
+        tag.attrs = {}
+        if tag.name == "a":
+            if re.match(r"https?://", href):
+                hn = re.fullmatch(r"https?://news\.ycombinator\.com/item\?id=(\d+)", href)
+                tag.attrs = {"href": f"/hn/item?id={hn[1]}"} if hn else {"href": href, "target": "_blank", "rel": "noopener noreferrer"}
+            else:
+                tag.unwrap()
+    return root.decode_contents()
+
+
+def count_replies(c):
+    return sum(1 + count_replies(k) for k in c.get("children") or [])
+
+
+def render_comment(c, op, depth=0):
+    kids = "".join(render_comment(k, op, depth + 1) for k in c.get("children") or [])
+    if not c.get("author") and not kids:
+        return ""
+    who = E_(c.get("author") or "[deleted]")
+    who = f'<b class="op">{who}</b>' if c.get("author") == op else f"<b>{who}</b>"
+    n = count_replies(c)
+    more = f" · {n} repl{'ies' if n != 1 else 'y'}" if n else ""
+    body = safe_html(c.get("text")) if c.get("text") else '<p class="meta">[deleted]</p>'
+    return (f'<details class="c" open><summary>{who} · {hn_when(c.get("created_at_i") or time.time())}{more}'
+            f'<span class="fold" aria-hidden="true"></span></summary><div class="ct">{body}</div>{kids}</details>')
+
+
+def render_thread(item_id):
+    try:
+        tree = hn_get(f"items/{item_id}", base="https://hn.algolia.com/api/v1/")
+        order = {k: n for n, k in enumerate((_safe_item(item_id) or {}).get("kids") or [])}
+    except Exception as ex:
+        log("hn thread failed:", item_id, repr(ex))
+        tree = None
+    if not tree or tree.get("type") not in ("story", "poll", "job"):
+        body = '<p class="note">Couldn\'t load this discussion just now. Check the internet connection and reload.</p>'
+        title = "Hacker News"
+    else:
+        title = tree.get("title") or "(untitled)"
+        thread = f"https://news.ycombinator.com/item?id={item_id}"
+        url = tree.get("url") or thread
+        tops = sorted(tree.get("children") or [], key=lambda c: order.get(c["id"], 10**9))
+        comments = "".join(render_comment(c, tree.get("author")) for c in tops)
+        total = count_replies(tree)
+        host = (urllib.parse.urlsplit(url).hostname or "").removeprefix("www.") if tree.get("url") else ""
+        buttons = [f'<a href="{E_(save_link(url, "epub"))}">EPUB</a>', f'<a href="{E_(save_link(url, "pdf"))}">PDF</a>']
+        if tree.get("url") and total:
+            buttons.append(f'<a href="{E_(save_link(thread, "epub"))}">Comments EPUB</a>')
+        story_text = f'<div class="ct lead">{safe_html(tree["text"])}</div>' if tree.get("text") else ""
+        body = (f'<article class="story"><h2 class="title">{link({"url": url}, title)}'
+                f'{f" <span class=meta>({E_(host)})</span>" if host else ""}</h2>'
+                f'<p class="meta">{tree.get("points") or 0} points · by {E_(tree.get("author"))} · '
+                f'{hn_when(tree.get("created_at_i") or time.time())} · {total} comments · {link({"url": thread}, "Open on Hacker News")}</p>'
+                f'{story_text}<span class="exports"><span class="meta">Export</span>{"".join(buttons)}</span></article>'
+                f'<section class="comments" aria-label="Comments">'
+                f'{comments or "<p class=meta>No comments yet.</p>"}</section>')
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{E_(title)} · Daily Reads</title><style>{CSS}</style></head><body><main>
+<header>{tabs("/hn")}<p class="meta"><a href="/hn" onclick="if(history.length>1){{history.back();return false}}">← Back to the list</a></p></header>
 {body}
 </main><script>{EXPORT_JS}</script></body></html>"""
 
@@ -673,6 +775,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "max-age=31536000, immutable")
             self.end_headers()
             return self.wfile.write(body)
+        if path == "/hn/item":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            item_id = q.get("id", [""])[0]
+            if not item_id.isdigit() or len(item_id) > 12:
+                return self.send_error(404)
+            return self.reply(200, "text/html; charset=utf-8", render_thread(int(item_id)).encode())
         if path == "/hn":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             which = q.get("list", ["top"])[0]

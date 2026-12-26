@@ -16,7 +16,7 @@ from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import exporter
+import exporter, xteink
 from bs4 import BeautifulSoup
 
 ROOT = Path(__file__).resolve().parent
@@ -404,12 +404,20 @@ a:hover{color:var(--accent);text-decoration-color:currentColor}
 .exports a{font:600 14px/1 var(--font);padding:10px 14px;border:1px solid var(--accent);border-radius:999px;text-decoration:none}
 .exports a:hover{background:var(--sun);color:var(--ink)}
 .exports a[aria-busy]{background:var(--sun)}
+.exports{flex-wrap:wrap}
+.exports a.send{background:var(--sun)}
+.exports a.send:hover{background:#eeb528}
+.sendnote{flex-basis:100%}
+.setup{max-width:640px}
+.setup ol{padding-left:22px}
+.setup li{margin-bottom:6px}
 .hn{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:repeat(2,1fr);gap:24px 36px}
 .hn li{counter-increment:n;padding-left:40px;position:relative}
 .hn li::before{content:counter(n);position:absolute;left:0;top:-3px;font-size:26px;font-weight:700;color:var(--accent)}
 .save{background:var(--card);border:1px solid var(--rule);border-radius:10px;padding:14px 16px;margin-bottom:32px}
 .save label{display:block;font:600 15.5px/1.4 var(--font);margin-bottom:8px}
-.save div{display:flex;gap:8px}
+.save div{display:flex;flex-wrap:wrap;gap:8px}
+.save input{flex-basis:100%}
 .save input{flex:1;min-width:0;font:16px var(--font);padding:10px 14px;border:1px solid var(--accent);border-radius:999px;background:#fff;color:var(--ink)}
 .save button{font:600 15px/1 var(--font);padding:10px 16px;border-radius:999px;border:1px solid var(--accent);background:var(--sun);color:var(--ink);cursor:pointer}
 .save button:hover{background:#eeb528}
@@ -478,10 +486,15 @@ def key(url):
     return hashlib.sha256(url.encode()).hexdigest()[:12]
 
 
+def send_button(url, title, label="Send to Xteink"):
+    href = "/send?" + urllib.parse.urlencode({"url": url})
+    return f'<a class="send" href="{E_(href)}" aria-label="{E_(label)}: {E_(title)}">{E_(label)}</a>'
+
+
 def export_buttons(it):
     base = f'/export/{key(it["url"])}'
     return (f'<span class="exports"><span class="meta">Export</span><a href="{base}.epub" aria-label="Export as EPUB: {E_(it["title"])}">EPUB</a>'
-            f'<a href="{base}.pdf" aria-label="Export as PDF: {E_(it["title"])}">PDF</a></span>')
+            f'<a href="{base}.pdf" aria-label="Export as PDF: {E_(it["title"])}">PDF</a>{send_button(it["url"], it["title"])}</span>')
 
 
 def story(it):
@@ -528,7 +541,23 @@ def tabs(here):
         f'<a href="{u}"{" aria-current=\"page\"" if u == here else ""}>{t}</a>' for u, t in pages) + "</nav>"
 
 
-EXPORT_JS = """document.querySelectorAll('.exports a').forEach(a => a.addEventListener('click', () => {
+EXPORT_JS = """document.querySelectorAll('.exports a.send').forEach(a => a.addEventListener('click', async e => {
+  e.preventDefault(); e.stopImmediatePropagation();
+  if (a.dataset.busy) return;
+  const t = a.dataset.label || a.textContent; a.dataset.label = t; a.dataset.busy = 1;
+  a.textContent = 'Sending…'; a.setAttribute('aria-busy', 'true');
+  let msg, ok = false;
+  try {
+    const r = await fetch(a.href + '&js=1'); const j = await r.json(); ok = j.ok; msg = j.message;
+    if (j.setup) { location.href = '/xteink?back=' + encodeURIComponent(location.pathname + location.search); return; }
+  } catch (err) { msg = 'Could not reach the newspaper.'; }
+  a.removeAttribute('aria-busy'); a.textContent = ok ? 'Sent ✓' : 'Not sent';
+  let note = a.parentElement.querySelector('.sendnote');
+  if (!note) { note = document.createElement('span'); note.className = 'sendnote meta'; note.setAttribute('role', 'status'); a.parentElement.append(note); }
+  note.textContent = msg;
+  setTimeout(() => { a.textContent = t; delete a.dataset.busy; }, ok ? 6000 : 3000);
+}));
+document.querySelectorAll('.exports a:not(.send)').forEach(a => a.addEventListener('click', () => {
   const t = a.textContent; a.textContent = 'Preparing…'; a.setAttribute('aria-busy', 'true');
   setTimeout(() => { a.textContent = t; a.removeAttribute('aria-busy'); }, 8000);
 }));"""
@@ -549,10 +578,10 @@ def render(ed):
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Daily Reads, {day:%-d %B %Y}</title><style>{CSS}</style></head><body><main>
-<header>{tabs("/")}<h1>Daily Reads</h1><p class="meta">{day:%A, %-d %B %Y} · built at {day:%-I:%M %p}{prev}</p></header>
+<header>{tabs("/")}<h1>Daily Reads</h1><p class="meta">{day:%A, %-d %B %Y} · built at {day:%-I:%M %p}{prev} · <a href="/xteink">Xteink settings</a></p></header>
 <form class="save" action="/save" method="get"><label for="save-url">Make an e-book from any article</label>
 <div><input id="save-url" name="url" type="url" inputmode="url" required placeholder="Paste a link" autocomplete="off">
-<button name="fmt" value="epub">EPUB</button><button name="fmt" value="pdf">PDF</button></div></form>
+<button name="fmt" value="epub">EPUB</button><button name="fmt" value="pdf">PDF</button><button name="fmt" value="send">Send to Xteink</button></div></form>
 {note}
 <section><h2>Three things in the world</h2>{wrap("world", ed["world"], story)}</section>
 <section><h2>Hacker News top {len(ed["hackernews"])}</h2>{hn}</section>
@@ -610,10 +639,11 @@ def hn_row(n, it):
     host = host.removeprefix("www.") if it.get("url") else ""
     meta = [f'{it.get("score", 0)} points', f'by {E_(it.get("by", "?"))}', hn_when(it.get("time", time.time())),
             f'<a href="/hn/item?id={it["id"]}">{it.get("descendants", 0)} comments</a>']
-    buttons = [f'<a href="{E_(save_link(url, "epub"))}" aria-label="Export as EPUB: {E_(title)}">EPUB</a>',
+    buttons = [send_button(url, title), f'<a href="{E_(save_link(url, "epub"))}" aria-label="Export as EPUB: {E_(title)}">EPUB</a>',
                f'<a href="{E_(save_link(url, "pdf"))}" aria-label="Export as PDF: {E_(title)}">PDF</a>']
     if it.get("url") and it.get("descendants"):
         buttons.append(f'<a href="{E_(save_link(thread, "epub"))}" aria-label="Export the comments as EPUB: {E_(title)}">Comments EPUB</a>')
+        buttons.insert(1, send_button(thread, title, "Send comments"))
     head = link({"url": url}, title) if it.get("url") else f'<a href="/hn/item?id={it["id"]}">{E_(title)}</a>'
     return (f'<li><span class="n">{n}</span><div><h3>{head}'
             f'{f" <span class=meta>({E_(host)})</span>" if host else ""}</h3>'
@@ -705,9 +735,10 @@ def render_thread(item_id):
         comments = "".join(render_comment(c, tree.get("author")) for c in tops)
         total = count_replies(tree)
         host = (urllib.parse.urlsplit(url).hostname or "").removeprefix("www.") if tree.get("url") else ""
-        buttons = [f'<a href="{E_(save_link(url, "epub"))}">EPUB</a>', f'<a href="{E_(save_link(url, "pdf"))}">PDF</a>']
+        buttons = [send_button(url, title), f'<a href="{E_(save_link(url, "epub"))}">EPUB</a>', f'<a href="{E_(save_link(url, "pdf"))}">PDF</a>']
         if tree.get("url") and total:
             buttons.append(f'<a href="{E_(save_link(thread, "epub"))}">Comments EPUB</a>')
+            buttons.insert(1, send_button(thread, title, "Send comments"))
         story_text = f'<div class="ct lead">{safe_html(tree["text"])}</div>' if tree.get("text") else ""
         body = (f'<article class="story"><h2 class="title">{link({"url": url}, title)}'
                 f'{f" <span class=meta>({E_(host)})</span>" if host else ""}</h2>'
@@ -753,6 +784,38 @@ def find_story(k):
     return None
 
 
+def epub_for(url):
+    """(EPUB bytes, title) for an article; articles from an edition reuse the saved export."""
+    it = find_story(key(url))
+    if not it:
+        return exporter.export(None, None, url, "epub")
+    saved = DATA / "exports" / f"{key(url)}.epub"
+    if not saved.exists():
+        data, _ = exporter.export(it["title"], it["source"], url, "epub")
+        saved.parent.mkdir(exist_ok=True)
+        part = saved.with_suffix(f".epub.{threading.get_ident()}")
+        part.write_bytes(data)
+        part.replace(saved)
+    return saved.read_bytes(), it["title"]
+
+
+def setup_page(back="/", error=""):
+    back = back if back.startswith("/") and not back.startswith("//") else "/"
+    err = f'<p class="note">{E_(error)}</p>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Xteink settings · Daily Reads</title><style>{CSS}</style></head><body><main class="setup">
+<header>{tabs("")}<h1>Your Xteink</h1></header>{err}
+<ol><li>On the X4, open the Wi-Fi file transfer screen while it's on your home Wi-Fi.</li>
+<li>Type the address it shows below. The newspaper remembers it.</li>
+<li>Keep that screen open when you tap Send to Xteink.</li></ol>
+<form class="save" method="post" action="/xteink"><label for="addr">Reader address</label>
+<div><input id="addr" name="address" inputmode="url" autocomplete="off" placeholder="192.168.29.50" value="{E_(xteink.address().removeprefix("http://"))}">
+<input type="hidden" name="back" value="{E_(back)}"><button>Save</button></div></form>
+<p><a href="{E_(back)}">Back</a></p>
+</main></body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     """/ is the newest edition, /YYYY-MM-DD.html a given day, /export/KEY.epub (or .pdf) one of its articles,
     /save?url=...&fmt=epub any article pasted into the page."""
@@ -765,7 +828,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_export(*wanted.groups())
         if path == "/save":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if q.get("fmt", [""])[0] == "send":
+                return self.send_to_reader(q.get("url", [""])[0].strip(), False)
             return self.send_pasted(q.get("url", [""])[0].strip(), q.get("fmt", ["epub"])[0])
+        if path == "/send":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self.send_to_reader(q.get("url", [""])[0].strip(), q.get("js", [""])[0] == "1")
+        if path == "/xteink":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self.reply(200, "text/html; charset=utf-8", setup_page(q.get("back", ["/"])[0]).encode())
         font = re.fullmatch(r"/fonts/(FantasqueSansMono-(?:Regular|Bold|Italic|BoldItalic)\.woff2)", path)
         if font:
             body = (ROOT / "fonts" / font[1]).read_bytes()
@@ -864,6 +935,54 @@ class Handler(BaseHTTPRequestHandler):
             if hn and (_safe_item(hn[1]) or {}).get("url"):
                 title += " (HN comments)"  # keeps it apart from the article's own file on the e-reader
             self.send_file(made[0], title, fmt, "article")
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/xteink":
+            return self.send_error(404)
+        size = int(self.headers.get("Content-Length") or 0)
+        if size > 4000:
+            return self.send_error(413)
+        form = urllib.parse.parse_qs(self.rfile.read(size).decode("utf-8", "replace"))
+        back = form.get("back", ["/"])[0]
+        try:
+            xteink.save_address(form.get("address", [""])[0])
+        except xteink.SendError as ex:
+            return self.reply(200, "text/html; charset=utf-8", setup_page(back, str(ex)).encode())
+        self.send_response(303)
+        self.send_header("Location", back if back.startswith("/") and not back.startswith("//") else "/")
+        self.end_headers()
+
+    def send_to_reader(self, url, as_json):
+        def answer(ok, message, setup=False):
+            if as_json:
+                return self.reply(200, "application/json", json.dumps({"ok": ok, "message": message, "setup": setup}).encode())
+            if setup:
+                return self.reply(200, "text/html; charset=utf-8", setup_page("/").encode())
+            page = (f'<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                    f'<title>Send to Xteink</title><style>{CSS}</style><main><h1>{"Sent" if ok else "Not sent"}</h1><p>{E_(message)}</p>'
+                    f'<p><a href="/">Back to Daily Reads</a> · <a href="/xteink">Xteink settings</a></p></main>')
+            return self.reply(200, "text/html; charset=utf-8", page.encode())
+
+        if not xteink.address():
+            return answer(False, "Set up your Xteink first.", setup=True)
+        if url and not re.match(r"https?://", url, re.I):
+            url = "https://" + url
+        if not re.fullmatch(r"https?://[^\s/?#]+\.[^\s]*", url):
+            return answer(False, "That doesn't look like a web address.")
+        try:
+            data, title = epub_for(url)
+            hn = re.fullmatch(r"https://news\.ycombinator\.com/item\?id=(\d+)", url)
+            if hn and (_safe_item(hn[1]) or {}).get("url"):
+                title += " (HN comments)"
+            name = (re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:60].strip("-") or "article") + ".epub"
+            said = xteink.send(name, data)
+        except (exporter.ExportError, xteink.SendError) as ex:
+            return answer(False, str(ex))
+        except Exception as ex:
+            log("send failed:", url, repr(ex))
+            return answer(False, "Something went wrong while making the file.")
+        log("sent to xteink:", name, said[:120])
+        return answer(True, f"“{title}” is on your Xteink" + (" (it was already there)." if said == "already on the reader" else "."))
 
     def log_message(self, *a):
         pass
